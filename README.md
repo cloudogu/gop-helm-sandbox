@@ -11,22 +11,22 @@ This allows for upgrading all cluster-resources managed by GOP or adding more fe
 
 ## GOP version and configuration
 
-This chart pins the GOP image to version `0.50.14`. If `image.tag` is empty, the chart uses the pinned
+This chart pins the GOP image to version `0.50.16`. If `image.tag` is empty, the chart uses the pinned
 `appVersion` from `Chart.yaml` as a fallback. Set `image.tag` only when you deliberately want to override
 the GOP version shipped with this chart.
 
 The complete GOP configuration is maintained in the GitOps Playground repository:
 
-* [Configuration reference for GOP 0.50.14](https://github.com/cloudogu/gitops-playground/blob/0.50.14/docs/Configuration.md)
-* [Configuration schema for GOP 0.50.14](https://raw.githubusercontent.com/cloudogu/gitops-playground/refs/tags/0.50.14/docs/configuration.schema.json)
+* [Configuration reference for GOP 0.50.16](https://github.com/cloudogu/gitops-playground/blob/0.50.16/docs/Configuration.md)
+* [Configuration schema for GOP 0.50.16](https://raw.githubusercontent.com/cloudogu/gitops-playground/refs/tags/0.50.16/docs/configuration.schema.json)
 
 Use the documentation matching the GOP image version. Configuration keys may change between GOP releases.
 
 ## Simple local installation
 
 ```bash
-GOP_VERSION='0.50.14'
-CHART_VERSION='0.4.4'
+GOP_VERSION='0.50.16'
+CHART_VERSION='0.5.0'
 bash <(curl -s "https://raw.githubusercontent.com/cloudogu/gitops-playground/${GOP_VERSION}/scripts/init-cluster.sh")
 
 # Pin the chart version for a reproducible installation.
