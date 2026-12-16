@@ -18,7 +18,7 @@ logLevel: trace # debug also possible, all other values result in info logging
 
 # This sets the container image more information can be found here: https://kubernetes.io/docs/concepts/containers/images/
 image:
-  repository: ghcr.io/cloudogu/gitops-playground
+  repository: ghcr.io/cloudogu/gitops-playground-sandbox
   # This sets the pull policy for images.
   pullPolicy: IfNotPresent
   # Pinned GOP release. If empty, the chart appVersion is used.
