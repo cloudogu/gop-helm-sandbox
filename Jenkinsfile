@@ -8,8 +8,11 @@ pipeline {
         label 'docker'
     }
 
+    parameters {
+        booleanParam(defaultValue: false, name: 'performRelease', description: 'Releases the chart version from Chart.yaml, which must not be tagged yet. Builds of main do this without the parameter. Outside the main branch, hover over the Resolve release stage in the stage view and click Confirm within 5 minutes, otherwise the build is aborted.')
+    }
+
     environment {
-        HELM_REPO_URL = 'ghcr.io/cloudogu'
         HELM_IMAGE = 'ghcr.io/cloudogu/helm:3'
         ORAS_IMAGE = 'ghcr.io/oras-project/oras:v1.3.4'
         GOLANG_IMAGE = 'golang:1.25-alpine'
@@ -59,13 +62,26 @@ pipeline {
 
         stage('Resolve release') {
             when {
-                branch 'main'
+                anyOf {
+                    branch 'main'
+                    expression { return params.performRelease }
+                }
             }
             steps {
                 script {
                     // A chart version without tag on the remote is released. Asking the remote means a local tag
                     // left over from an aborted release build in a reused workspace does not block a retry.
-                    env.RELEASE = sh(script: 'git ls-remote --tags --refs origin "refs/tags/$CHART_VERSION"', returnStdout: true).trim() ? 'false' : 'true'
+                    def tagged = sh(script: 'git ls-remote --tags --refs origin "refs/tags/$CHART_VERSION"', returnStdout: true).trim()
+                    if (tagged && params.performRelease) {
+                        error("Chart version ${env.CHART_VERSION} is already released - set an unreleased version in Chart.yaml.")
+                    }
+                    env.RELEASE = tagged ? 'false' : 'true'
+                    if (env.RELEASE == 'true' && env.BRANCH_NAME != 'main') {
+                        timeout(time: 5, unit: 'MINUTES') {
+                            input message: "WARNING: Chart version ${env.CHART_VERSION} would be released from branch '${env.BRANCH_NAME}', not 'main'. Continue?",
+                                    ok: 'Release from non-main branch'
+                        }
+                    }
                     echo(env.RELEASE == 'true' ? "Releasing chart version ${env.CHART_VERSION}" : "Chart version ${env.CHART_VERSION} is already released")
                 }
             }
@@ -106,22 +122,28 @@ pipeline {
                         }
                         sbomPublish(file: sbom, repository: env.GITHUB_REPOSITORY, tag: env.CHART_VERSION, credentialsId: 'cesmarvin-ghcr', image: env.GOLANG_IMAGE)
 
-                        // gop-helm-sandbox has the same chart name, so it must not push to the chart repository.
-                        if (env.GITHUB_REPOSITORY == 'cloudogu/gop-helm') {
+                        // gop-helm-sandbox has the same chart name, so it pushes below its own path, not over the released chart.
+                        def helmRepo = env.GITHUB_REPOSITORY == 'cloudogu/gop-helm' ? 'ghcr.io/cloudogu' : "ghcr.io/${env.GITHUB_REPOSITORY}"
+                        def chartDigest
+                        withEnv(["HELM_REPO_URL=${helmRepo}"]) {
                             docker.image(env.HELM_IMAGE).inside('--entrypoint=""') {
-                                sh '''
-                                    printf '%s' "$GH_TOKEN" | helm registry login ${HELM_REPO_URL} -u "$GH_USERNAME" --password-stdin
+                                // Only the digest goes to stdout, it binds the attached SBOM to exactly the pushed chart.
+                                chartDigest = sh(returnStdout: true, script: '''
+                                    printf '%s' "$GH_TOKEN" | helm registry login "${HELM_REPO_URL%%/*}" -u "$GH_USERNAME" --password-stdin >&2
 
-                                    if helm pull oci://${HELM_REPO_URL}/${CHART_NAME} --version $CHART_VERSION -d "$(mktemp -d)"; then
-                                        echo "Error: Chart version already exists in repository"
+                                    if helm pull oci://${HELM_REPO_URL}/${CHART_NAME} --version $CHART_VERSION -d "$(mktemp -d)" >&2; then
+                                        echo "Error: Chart version already exists in repository" >&2
                                         exit 1
                                     fi
 
-                                    helm push "${CHART_NAME}-${CHART_VERSION}.tgz" oci://${HELM_REPO_URL}
-                                '''
+                                    helm push "${CHART_NAME}-${CHART_VERSION}.tgz" oci://${HELM_REPO_URL} > helm-push.log 2>&1 || { cat helm-push.log >&2; exit 1; }
+                                    cat helm-push.log >&2
+                                    sed -n 's/^Digest: //p' helm-push.log
+                                ''').trim()
                             }
-                            currentBuild.description = "$HELM_REPO_URL/$CHART_NAME:$CHART_VERSION"
                         }
+                        sbomAttach(file: sbom, image: "${helmRepo}/${env.CHART_NAME}@${chartDigest}", credentialsId: 'cesmarvin-ghcr', orasImage: env.ORAS_IMAGE)
+                        currentBuild.description = "${helmRepo}/${env.CHART_NAME}:${env.CHART_VERSION}"
 
                         // Chart and SBOM assets exist: push the signed tag and make the draft release public.
                         sh '''
