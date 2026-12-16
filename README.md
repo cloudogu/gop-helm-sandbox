@@ -184,7 +184,10 @@ spec:
 
 ## Releasing
 
-Before releasing the chart:
+A chart version is released when it reaches `main`: the GOP release build opens a pull request that bumps the chart,
+and merging it starts the release. Changes merged without a version bump are not released.
+
+Before releasing the chart by hand, on a pull request against `main`:
 
 1. Set `version` in `Chart.yaml` to the new chart version.
 2. Set `appVersion` in `Chart.yaml` and `image.tag` in `values.yaml` to the same released GOP version.
@@ -192,17 +195,28 @@ Before releasing the chart:
 4. Run `helm lint .` and `helm unittest .`.
 
 Keeping `image.tag` and `appVersion` pinned prevents installations from unexpectedly using `latest`.
-The chart release job requires the Git tag to match `version` from `Chart.yaml`.
 
-On `main` branch:
+When the `main` build finds no Git tag for `version` from `Chart.yaml`, it:
 
-```shell
-TAG=0.4.3
+1. creates a draft GitHub release,
+2. attaches a signed CycloneDX SBOM of the chart (`<chart>-<version>.sbom.cdx.json` with `.sha256` and `.asc`),
+   listing the chart and the GOP image pinned to its digest,
+3. pushes the chart to `oci://ghcr.io/cloudogu` (only in `gop-helm`, not in `gop-helm-sandbox`),
+4. pushes the signed tag `<version>` and publishes the release.
 
-git checkout main
-[[ $? -eq 0 ]] && git pull
-[[ $? -eq 0 ]] && git tag -s $TAG -m $TAG
-[[ $? -eq 0 ]] && git push --follow-tags
+### Verifying the SBOM
 
-[[ $? -eq 0 ]] && xdg-open https://ecosystem.cloudogu.com/jenkins/job/cloudogu-github/job/gop-helm/job/main/build?delay=0sec
+The SBOM signature is created with the key of our bot account ces-marvin (key UID: `Renovate Bot <cesmarvin@cloudogu.com>`).
+
+|                         |                                                                                |
+|-------------------------|--------------------------------------------------------------------------------|
+| Primary key fingerprint | `8605 0FEF A0D7 B166 541F 5B35 503C 1B6C 9673 D8BF`                            |
+| Keyserver               | [keys.openpgp.org](https://keys.openpgp.org/search?q=cesmarvin%40cloudogu.com) |
+
+```bash
+gpg --keyserver hkps://keys.openpgp.org --recv-keys 86050FEFA0D7B166541F5B35503C1B6C9673D8BF
+gpg --verify gop-helm-<version>.sbom.cdx.json.asc gop-helm-<version>.sbom.cdx.json
 ```
+
+`gpg --verify` must report `Good signature`, and the fingerprint must match the one above.
+The warning `This key is not certified with a trusted signature` is expected unless you have certified the key locally.

@@ -1,101 +1,137 @@
 #!groovy
-@Library('github.com/cloudogu/ces-build-lib@bc16ce2e')
+// sbom-lib is configured as Global Trusted Pipeline Library on the in-house Jenkins.
+@Library(['github.com/cloudogu/ces-build-lib@bc16ce2e', 'sbom-lib@1.0.0'])
 import com.cloudogu.ces.cesbuildlib.*
 
 pipeline {
     agent {
-        docker {
-            image 'ghcr.io/cloudogu/helm:3'
-            args '--entrypoint=""'
-        }
+        label 'docker'
     }
 
     environment {
         HELM_REPO_URL = 'ghcr.io/cloudogu'
+        HELM_IMAGE = 'ghcr.io/cloudogu/helm:3'
+        ORAS_IMAGE = 'ghcr.io/oras-project/oras:v1.3.4'
+        GOLANG_IMAGE = 'golang:1.25-alpine'
+        GITHUB_REPOSITORY = sh(script: "git remote get-url origin | sed -E 's#^(git@github.com:|https://github.com/)##; s#[.]git\$##'", returnStdout: true).trim()
         CHART_VERSION = sh(script: "grep '^version:' Chart.yaml | awk '{print \$2}'", returnStdout: true).trim()
         CHART_NAME = sh(script: "grep '^name:' Chart.yaml | awk '{print \$2}'", returnStdout: true).trim()
-
     }
 
     stages {
-        stage('Checkout') {
-            steps {
-                checkout scm
-                script {
-                    // Jenkins seems to do a sparse checkout only, but we want to check tags as well
-                    sh "git fetch --tags --force"
+        stage('Chart') {
+            agent {
+                docker {
+                    image "${env.HELM_IMAGE}"
+                    args '--entrypoint=""'
+                    reuseNode true
+                }
+            }
+            stages {
+                stage('Validate Chart') {
+                    steps {
+                        sh '''
+                            helm version
+                            helm lint .
+                        '''
+                    }
+                }
+
+                stage('Run Unit Tests') {
+                    steps {
+                        sh '''
+                            helm plugin install https://github.com/helm-unittest/helm-unittest > /dev/null
+                            helm unittest .
+                        '''
+                    }
+                }
+
+                stage('Package Chart') {
+                    steps {
+                        sh '''
+                            helm package .
+                        '''
+                        archiveArtifacts artifacts: "*.tgz", fingerprint: true
+                    }
                 }
             }
         }
 
-        stage('Validate Chart') {
-            steps {
-                sh '''
-                    helm version
-                    helm lint .
-                '''
-            }
-        }
-
-        stage('Run Unit Tests') {
-            steps {
-                sh '''
-                    helm plugin install https://github.com/helm-unittest/helm-unittest > /dev/null
-                    helm unittest .
-                '''
-            }
-        }
-
-        stage('Package Chart') {
-            steps {
-                sh '''
-                    helm package .
-                '''
-                archiveArtifacts artifacts: "*.tgz", fingerprint: true
-            }
-        }
-
-        stage('Push to Helm Repository') {
+        stage('Resolve release') {
             when {
                 branch 'main'
             }
             steps {
                 script {
-                    withCredentials([usernamePassword(credentialsId: 'cesmarvin-ghcr', usernameVariable: 'USER', passwordVariable: 'PASSWORD')]) {
+                    // A chart version without tag on the remote is released. Asking the remote means a local tag
+                    // left over from an aborted release build in a reused workspace does not block a retry.
+                    env.RELEASE = sh(script: 'git ls-remote --tags --refs origin "refs/tags/$CHART_VERSION"', returnStdout: true).trim() ? 'false' : 'true'
+                    echo(env.RELEASE == 'true' ? "Releasing chart version ${env.CHART_VERSION}" : "Chart version ${env.CHART_VERSION} is already released")
+                }
+            }
+        }
+
+        stage('Release') {
+            when {
+                expression { return env.RELEASE == 'true' }
+            }
+            steps {
+                script {
+                    def sbom = "${sbomName()}.cdx.json"
+                    sbomGenerateChart(chart: "${env.CHART_NAME}-${env.CHART_VERSION}.tgz", name: sbomName(),
+                            helmImage: env.HELM_IMAGE, orasImage: env.ORAS_IMAGE, credentialsId: 'cesmarvin-ghcr')
+                    sbomSign(file: sbom, credentialsId: 'cesmarvin_signing_gpg_privkey')
+                    signTag(env.CHART_VERSION)
+
+                    withCredentials([usernamePassword(
+                            credentialsId: 'cesmarvin-ghcr',
+                            usernameVariable: 'GH_USERNAME',
+                            passwordVariable: 'GH_TOKEN'
+                    )]) {
+                        docker.image(env.GOLANG_IMAGE).inside("--entrypoint '' -u 0:0") {
+                            // The tag is not pushed yet, so a draft is not bound to it. The tag is pushed once the release is complete.
+                            // A draft left over from an aborted release build is removed, so a retry with the same version works.
+                            sh '''
+                                apk add --no-cache github-cli
+                                if [ "$(gh release view "$CHART_VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft -q .isDraft 2>/dev/null)" = "true" ]; then
+                                    gh release delete "$CHART_VERSION" --repo "$GITHUB_REPOSITORY" --yes
+                                fi
+                                gh release create "$CHART_VERSION" \
+                                    --repo "$GITHUB_REPOSITORY" \
+                                    --target "$GIT_COMMIT" \
+                                    --title "$CHART_VERSION" \
+                                    --generate-notes \
+                                    --draft
+                            '''
+                        }
+                        sbomPublish(file: sbom, repository: env.GITHUB_REPOSITORY, tag: env.CHART_VERSION, credentialsId: 'cesmarvin-ghcr', image: env.GOLANG_IMAGE)
+
+                        // gop-helm-sandbox has the same chart name, so it must not push to the chart repository.
+                        if (env.GITHUB_REPOSITORY == 'cloudogu/gop-helm') {
+                            docker.image(env.HELM_IMAGE).inside('--entrypoint=""') {
+                                sh '''
+                                    printf '%s' "$GH_TOKEN" | helm registry login ${HELM_REPO_URL} -u "$GH_USERNAME" --password-stdin
+
+                                    if helm pull oci://${HELM_REPO_URL}/${CHART_NAME} --version $CHART_VERSION -d "$(mktemp -d)"; then
+                                        echo "Error: Chart version already exists in repository"
+                                        exit 1
+                                    fi
+
+                                    helm push "${CHART_NAME}-${CHART_VERSION}.tgz" oci://${HELM_REPO_URL}
+                                '''
+                            }
+                            currentBuild.description = "$HELM_REPO_URL/$CHART_NAME:$CHART_VERSION"
+                        }
+
+                        // Chart and SBOM assets exist: push the signed tag and make the draft release public.
                         sh '''
-                            # Seems difficult with jenkins
-                            # git tag $CHART_VERSION
-                            # git push --tags
-
-                            CURRENT_TAG=$(git tag --points-at HEAD)
-                            
-                            # Check if both conditions are true
-                            if [[ -n "$CURRENT_TAG" ]] && [[ "$CURRENT_TAG" == "$CHART_VERSION" ]]; then
-                                helm registry login ${HELM_REPO_URL} -u $USER -p $PASSWORD
-
-                                if helm pull oci://${HELM_REPO_URL}/${CHART_NAME}  --version $CHART_VERSION; then
-                                    echo "Error: Chart version already exists in repository"
-                                    exit 1
-                                fi
-                            
-                                helm push $(ls *.tgz) oci://${HELM_REPO_URL}
-                                echo "$CHART_VERSION" > pushedVersion.txt
-                            else
-                                echo "Not pushing :"
-                                if [[ -z "$CURRENT_TAG" ]]; then
-                                    echo "- Current HEAD has no tag"
-                                else
-                                    echo "- Current HEAD tag: $CURRENT_TAG"
-                                    echo "- Chart version: $CHART_VERSION"
-                                    echo "Tag and chart version missmatch!"
-                                    exit 1
-                                fi
-                            fi
+                            git -c credential.helper='!f() { echo username=$GH_USERNAME; echo password=$GH_TOKEN; }; f' push origin "$CHART_VERSION"
                         '''
-
-                        if (fileExists('pushedVersion.txt')) {
-                            currentBuild.description = "$HELM_REPO_URL/$CHART_NAME:${readFile 'pushedVersion.txt'}"
-                            sh 'rm pushedVersion.txt'
+                        docker.image(env.GOLANG_IMAGE).inside("--entrypoint '' -u 0:0") {
+                            sh '''
+                                apk add --no-cache github-cli
+                                gh release edit "$CHART_VERSION" --repo "$GITHUB_REPOSITORY" --draft=false
+                            '''
                         }
                     }
                 }
@@ -110,4 +146,30 @@ pipeline {
             }
         }
     }
+}
+
+// Creates a local annotated tag signed with the GPG key of the build user. The tag is not pushed.
+void signTag(String tagName) {
+    withEnv(["TAG_TO_SIGN=${tagName}"]) {
+        // The key is stored with literal "\n" sequences, printf '%b' expands them
+        withCredentials([string(credentialsId: 'cesmarvin_signing_gpg_privkey', variable: 'GPG_KEY')]) {
+            sh '''
+                export GNUPGHOME="$(mktemp -d)"
+                trap 'gpgconf --kill gpg-agent; rm -rf "$GNUPGHOME"' EXIT
+                printf '%b' "$GPG_KEY" | gpg --batch --import
+                KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '/^sec/ {print $5; exit}')
+                # Tagger identity must match the key's UID, taken from the key itself
+                UID_STR=$(gpg --list-secret-keys --with-colons "$KEY_ID" | awk -F: '/^uid/ {print $10; exit}')
+                export GIT_COMMITTER_NAME="${UID_STR% <*}"
+                export GIT_COMMITTER_EMAIL="${UID_STR##*<}"; GIT_COMMITTER_EMAIL="${GIT_COMMITTER_EMAIL%>}"
+                git tag -d "$TAG_TO_SIGN" 2>/dev/null || true
+                git -c user.signingkey="$KEY_ID" tag -s "$TAG_TO_SIGN" -m "$TAG_TO_SIGN"
+            '''
+        }
+    }
+}
+
+// Base name of the SBOM files, named like the release assets.
+String sbomName() {
+    return "${env.CHART_NAME}-${env.CHART_VERSION}.sbom"
 }
