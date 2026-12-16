@@ -196,12 +196,18 @@ Before releasing the chart by hand, on a pull request against `main`:
 
 Keeping `image.tag` and `appVersion` pinned prevents installations from unexpectedly using `latest`.
 
-When the `main` build finds no Git tag for `version` from `Chart.yaml`, it:
+To release from another branch, start its build with `performRelease` checked
+(Build with Parameters). The build pauses in the `Resolve release` stage: hover over it in the stage view and click
+Confirm within 5 minutes, otherwise the build is aborted. With `performRelease`, a version that is already tagged fails
+the build.
+
+When the `main` build or a build with `performRelease` finds no Git tag for `version` from `Chart.yaml`, it:
 
 1. creates a draft GitHub release,
 2. attaches a signed CycloneDX SBOM of the chart (`<chart>-<version>.sbom.cdx.json` with `.sha256` and `.asc`),
    listing the chart and the GOP image pinned to its digest,
-3. pushes the chart to `oci://ghcr.io/cloudogu` (only in `gop-helm`, not in `gop-helm-sandbox`),
+3. pushes the chart to `oci://ghcr.io/cloudogu` (`gop-helm-sandbox`: `oci://ghcr.io/cloudogu/gop-helm-sandbox`) and
+   attaches the SBOM with `.asc` and `.sha256` to the chart's digest as OCI artifacts,
 4. pushes the signed tag `<version>` and publishes the release.
 
 ### Verifying the SBOM
